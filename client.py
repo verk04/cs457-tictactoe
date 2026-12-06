@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # client.py - tic-tac-toe client
-# Usage: python3 client.py -i server.verkhovoy.edu -p 8080
+# Usage: python3 client.py -i server.verkhovoy.edu -p 8080 [-n NAME]
+# If you get disconnected mid-game, run the same command again to rejoin.
 
 import argparse
 import socket
@@ -22,6 +23,9 @@ def parse_args():
     parser.add_argument("-p", dest="port", type=port_type, required=True,
                         metavar="PORT",
                         help="server port (1024-65535)")
+    parser.add_argument("-n", dest="name", default=None, metavar="NAME",
+                        help="player alias, used to rejoin your seat if "
+                             "you get disconnected (optional)")
     return parser.parse_args()
 
 
@@ -99,8 +103,24 @@ def take_turn(sock, player_id):
     return True
 
 
-def play(sock):
-    send_msg(sock, {"msg_type": "CONNECT"})
+def show_turn(sock, player_id, active):
+    # prints whose turn it is, and prompts if it's ours.
+    # returns False if the player quit
+    if active is None:
+        return True  # round just ended
+    if active == player_id:
+        print(f">>> Your Turn ({symbol_for(player_id)})")
+        return take_turn(sock, player_id)
+    print(f"Waiting for {active}...")
+    return True
+
+
+def play(sock, name):
+    connect_msg = {"msg_type": "CONNECT"}
+    if name:
+        connect_msg["player_name"] = name
+    send_msg(sock, connect_msg)
+
     reader = MessageReader(sock)
     player_id = None
     my_turn = False
@@ -128,19 +148,42 @@ def play(sock):
             print()
             active = msg.get("active_player")
             my_turn = (active == player_id)
-            if active is None:
-                continue  # game ended, GAME_OVER is next
-            if my_turn:
-                print(f">>> Your Turn ({symbol_for(player_id)})")
-                if not take_turn(sock, player_id):
-                    return
-            else:
-                print(f"Waiting for {active}...")
+            if not show_turn(sock, player_id, active):
+                return
+
+        elif msg_type == "STATE_RESUME":
+            # we reconnected, the server sent back our saved game
+            player_id = msg["player_id"]
+            print("\n========== Game Resumed ==========")
+            print(f"You are {player_id} ({symbol_for(player_id)}).")
+            print(format_scores(msg["scores"]))
+            print()
+            print(render_board(msg["board"]))
+            print()
+            active = msg.get("active_player")
+            my_turn = (active == player_id)
+            if not show_turn(sock, player_id, active):
+                return
+
+        elif msg_type == "OPPONENT_DISCONNECTED":
+            print(f"\n[INFO] {msg['player_id']} disconnected. Waiting up to "
+                  f"{msg['grace_seconds']}s for them to reconnect...")
+
+        elif msg_type == "OPPONENT_RECONNECTED":
+            # just for display, the game keeps going from where it was
+            print(f"\n[INFO] {msg['player_id']} reconnected. "
+                  "Game continues.")
+            print(format_scores(msg["scores"]))
+            print()
+            print(render_board(msg["board"]))
+            print()
+            if msg.get("active_player") != player_id:
+                print(f"Waiting for {msg.get('active_player')}...")
 
         elif msg_type == "ERROR":
             print(f"[SERVER] {msg.get('message')}")
-            if player_id is None and "full" in msg.get("message", ""):
-                return
+            if player_id is None:
+                return  # rejected before joining a game
             if my_turn:  # bad move, try again
                 if not take_turn(sock, player_id):
                     return
@@ -150,7 +193,9 @@ def play(sock):
             print(msg.get("result"))
             if "scores" in msg:
                 print(format_scores(msg["scores"]))
-            return
+            if msg.get("match_over", True):
+                return
+            print("Starting next round...")
 
         else:
             print(f"[WARN] Unknown message from server: {msg}")
@@ -164,9 +209,12 @@ def main():
     print(f"Connected to {server_ip}:{args.port}")
 
     try:
-        play(sock)
+        play(sock, args.name)
     except (KeyboardInterrupt, EOFError):
-        print("\nGoodbye!")
+        print("\nDisconnected. Run the same command again within the grace "
+              "period to rejoin.")
+    except (ConnectionResetError, BrokenPipeError) as e:
+        print(f"\n[ERROR] Connection lost ({type(e).__name__}).")
     except OSError as e:
         print(f"\n[ERROR] Connection lost: {e}")
     finally:

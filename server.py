@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 # server.py - tic-tac-toe server
 # Main thread accepts connections, each player gets a worker thread,
-# and all game state is protected by one lock (see docs/concurrency_design.md).
-# Usage: python3 server.py -p 8080
+# and all game state is protected by one lock (see sprint_2_concurrency.md).
+# If a player drops mid-game, their seat and the game are held for a grace
+# period so they can reconnect and pick up where they left off.
+# Usage: python3 server.py -p 8080 [-g 60]
 
 import argparse
 import random
@@ -16,8 +18,9 @@ HOST = "0.0.0.0"
 PLAYER_IDS = ("Player 1", "Player 2")
 BOARD_MARK = {"Player 1": "P1", "Player 2": "P2"}
 EMPTY = "-"
+DEFAULT_GRACE = 60  # seconds a dropped player has to reconnect
 
-# FSM states from fsm_specification.md
+# FSM states from sprint_1_fsm.md
 INIT = "INIT"
 WAITING_FOR_PLAYERS = "WAITING_FOR_PLAYERS"
 GAME_START = "GAME_START"
@@ -43,39 +46,44 @@ class GameState:
     # Everything the threads share. Public methods take the lock;
     # methods starting with _ expect the lock to already be held.
 
-    def __init__(self):
+    def __init__(self, grace):
         self.state_lock = threading.Lock()
-        self.players = {}       # player_id -> socket
-        self.connected = set()  # players that have sent CONNECT
+        self.grace = grace
+        self.players = {}       # player_id -> socket (None while dropped)
+        self.names = {}         # player_id -> alias the client sent
+        self.disconnected = {}  # player_id -> grace period timer
         self.board = [EMPTY] * 9
         self.active_player = None
         self.scores = {"Player 1": 0, "Player 2": 0, "draws": 0}
         self.state = INIT
         self._transition(WAITING_FOR_PLAYERS)
 
-    def reserve_seat(self, sock):
-        # called from the accept loop, returns None if the game is full
+    def join(self, sock, name):
+        # called when a client sends CONNECT. Returns its player_id,
+        # or None if there's no seat for it.
         with self.state_lock:
+            if self.disconnected:
+                return self._reconnect(sock, name)
+
             if self.state != WAITING_FOR_PLAYERS:
                 return None
             for player_id in PLAYER_IDS:
                 if player_id not in self.players:
-                    self.players[player_id] = sock
-                    return player_id
-            return None
+                    break
+            else:
+                return None
 
-    def handle_connect(self, player_id, sock):
-        with self.state_lock:
-            if self.players.get(player_id) is not sock:
-                return
-            self.connected.add(player_id)
-            print(f"[SERVER] {player_id} sent CONNECT")
+            self.players[player_id] = sock
+            self.names[player_id] = name or player_id
+            print(f"[SERVER] {player_id} joined "
+                  f"(alias: {self.names[player_id]})")
 
-            if len(self.connected) < len(PLAYER_IDS):
+            if len(self.players) < len(PLAYER_IDS):
                 self._send(sock, {"msg_type": "LOBBY_WAIT",
                                   "message": "Waiting for opponent..."})
             else:
                 self._start_game()
+            return player_id
 
     def handle_move(self, player_id, sock, msg):
         # the whole move is checked and applied inside the lock so two
@@ -110,14 +118,14 @@ class GameState:
 
             self._transition(CHECK_WIN_DRAW)
             winner = self._check_winner()
-            game_ended = winner is not None or EMPTY not in self.board
-            next_player = None if game_ended else other_player(player_id)
+            round_ended = winner is not None or EMPTY not in self.board
+            next_player = None if round_ended else other_player(player_id)
 
             self._broadcast({"msg_type": "STATE_UPDATE",
                              "board": self.board,
                              "active_player": next_player})
 
-            if not game_ended:
+            if not round_ended:
                 self.active_player = next_player
                 self._transition(PLAYER_TURN)
                 return
@@ -128,29 +136,99 @@ class GameState:
             else:
                 self.scores["draws"] += 1
                 result = "Draw - the board is full"
-            self._game_over(result)
 
-    def handle_disconnect(self, player_id, sock):
+            # round over: send the result, then start the next round with
+            # the same players so the scores keep adding up
+            self._transition(GAME_OVER)
+            print(f"[SERVER] Round over: {result}")
+            self._broadcast({"msg_type": "GAME_OVER", "result": result,
+                             "scores": self.scores, "match_over": False})
+            self._start_game()
+
+    def handle_disconnect(self, player_id, sock, reason, on_purpose):
         with self.state_lock:
             if self.players.get(player_id) is not sock:
-                return  # already cleaned up after GAME_OVER
+                return  # already cleaned up
 
-            print(f"[SERVER] {player_id} disconnected")
-            del self.players[player_id]
-            self.connected.discard(player_id)
+            print(f"[SERVER] {player_id} connection lost: {reason}")
 
             if self.state == WAITING_FOR_PLAYERS:
-                return  # no game yet, just free the seat
+                # nobody is playing yet, just free the seat
+                del self.players[player_id]
+                self.names.pop(player_id, None)
+                return
 
-            # left mid-game, so the other player wins by forfeit
-            winner = other_player(player_id)
-            self.scores[winner] += 1
-            self._game_over(f"{winner} wins - opponent disconnected")
+            if on_purpose:
+                # player typed q, so they forfeit right away
+                winner = other_player(player_id)
+                self.scores[winner] += 1
+                self._end_match(f"{winner} wins - opponent quit")
+                return
 
-    def send_error(self, player_id, sock, message):
+            # dropped mid-game: keep everything and wait for them to come back
+            self.players[player_id] = None
+            timer = threading.Timer(self.grace, self._grace_expired,
+                                    args=(player_id, sock))
+            timer.daemon = True
+            self.disconnected[player_id] = (timer, sock)
+            timer.start()
+            print(f"[SERVER] {player_id} marked TEMPORARILY_DISCONNECTED, "
+                  f"holding game state for {self.grace}s")
+            print(f"[SERVER] Saved state: board={self.board} "
+                  f"active_player={self.active_player} "
+                  f"scores={self.scores}")
+            self._broadcast({"msg_type": "OPPONENT_DISCONNECTED",
+                             "player_id": player_id,
+                             "grace_seconds": self.grace})
+
+    # ---------------- helpers (lock already held) ----------------
+
+    def _reconnect(self, sock, name):
+        # find the dropped seat this client belongs to
+        player_id = None
+        for pid in self.disconnected:
+            if name is None or self.names.get(pid) == name:
+                player_id = pid
+                break
+        if player_id is None:
+            return None
+
+        timer, _ = self.disconnected.pop(player_id)
+        timer.cancel()
+        self.players[player_id] = sock
+        print(f"[SERVER] {player_id} reconnected, re-attached new socket")
+
+        # the returning player gets the full saved state
+        self._send(sock, {"msg_type": "STATE_RESUME",
+                          "player_id": player_id,
+                          "board": self.board,
+                          "active_player": self.active_player,
+                          "scores": self.scores})
+        # the other player gets the same info, just to display
+        opponent = self.players.get(other_player(player_id))
+        if opponent is not None:
+            self._send(opponent, {"msg_type": "OPPONENT_RECONNECTED",
+                                  "player_id": player_id,
+                                  "board": self.board,
+                                  "active_player": self.active_player,
+                                  "scores": self.scores})
+        return player_id
+
+    def _grace_expired(self, player_id, old_sock):
+        # runs on the timer's thread if the player never came back
         with self.state_lock:
-            if self.players.get(player_id) is sock:
-                self._send_error(sock, message)
+            entry = self.disconnected.get(player_id)
+            if entry is None or entry[1] is not old_sock:
+                return  # they reconnected, or this timer is old
+            del self.disconnected[player_id]
+            print(f"[SERVER] {player_id} did not reconnect within "
+                  f"{self.grace}s")
+            winner = other_player(player_id)
+            if self.players.get(winner) is not None:
+                self.scores[winner] += 1
+                self._end_match(f"{winner} wins - opponent disconnected")
+            else:
+                self._end_match("Both players left")
 
     def _transition(self, new_state):
         print(f"[FSM] {self.state} -> {new_state}")
@@ -172,23 +250,27 @@ class GameState:
                          "board": self.board,
                          "active_player": self.active_player})
 
-    def _game_over(self, result):
+    def _end_match(self, result):
         self._transition(GAME_OVER)
-        print(f"[SERVER] Game over: {result}")
-        self._broadcast({"msg_type": "GAME_OVER",
-                         "result": result,
-                         "scores": self.scores})
+        print(f"[SERVER] Match over: {result}")
+        self._broadcast({"msg_type": "GAME_OVER", "result": result,
+                         "scores": self.scores, "match_over": True})
 
         # close this match's sockets and go back to the lobby
         self._transition(CLEANUP)
+        for timer, _ in self.disconnected.values():
+            timer.cancel()
+        self.disconnected.clear()
         for sock in self.players.values():
+            if sock is None:
+                continue
             try:
                 sock.shutdown(socket.SHUT_RDWR)  # unblocks that thread's recv
             except OSError:
                 pass
             sock.close()
         self.players.clear()
-        self.connected.clear()
+        self.names.clear()
         self.board = [EMPTY] * 9
         self.active_player = None
         self._transition(WAITING_FOR_PLAYERS)
@@ -209,6 +291,8 @@ class GameState:
 
     def _send(self, sock, msg):
         # if a send fails, that client's own thread handles the cleanup
+        if sock is None:
+            return
         try:
             send_msg(sock, msg)
         except OSError:
@@ -221,34 +305,74 @@ class GameState:
         for sock in self.players.values():
             self._send(sock, msg)
 
+    def send_error(self, player_id, sock, message):
+        with self.state_lock:
+            if self.players.get(player_id) is sock:
+                self._send_error(sock, message)
 
-def handle_client(game, sock, addr, player_id):
+
+def reject(sock, message):
+    try:
+        send_msg(sock, {"msg_type": "ERROR", "message": message})
+    except OSError:
+        pass
+    sock.close()
+
+
+def handle_client(game, sock, addr):
     # worker thread for one client
     reader = MessageReader(sock)
+    player_id = None
+    reason = "connection closed (0-byte recv)"
+    on_purpose = False
     try:
+        # the first message has to be CONNECT
+        msg = reader.read()
+        if msg is None or msg.get("msg_type") != "CONNECT":
+            reject(sock, "First message must be CONNECT.")
+            return
+        player_id = game.join(sock, msg.get("player_name"))
+        if player_id is None:
+            print(f"[SERVER] Rejected {addr[0]}:{addr[1]} (game full)")
+            reject(sock, "Game is full. Try again later.")
+            return
+        print(f"[SERVER] {addr[0]}:{addr[1]} is {player_id}")
+
         while True:
             msg = reader.read()
             if msg is None:
                 break  # client closed the connection
 
             msg_type = msg.get("msg_type")
-            if msg_type == "CONNECT":
-                game.handle_connect(player_id, sock)
-            elif msg_type == "MOVE":
+            if msg_type == "MOVE":
                 game.handle_move(player_id, sock, msg)
             elif msg_type == "DISCONNECT":
+                reason = "player quit (DISCONNECT)"
+                on_purpose = True
                 break
             elif msg_type == "MALFORMED":
                 game.send_error(player_id, sock, "Malformed message.")
             else:
                 game.send_error(player_id, sock,
                                 f"Unknown msg_type: {msg_type}")
-    except OSError:
-        pass  # connection reset, or closed during CLEANUP
+    except (ConnectionResetError, BrokenPipeError) as e:
+        reason = type(e).__name__
+    except OSError as e:
+        reason = f"socket error ({e})"
     finally:
-        game.handle_disconnect(player_id, sock)
+        if player_id is not None:
+            game.handle_disconnect(player_id, sock, reason, on_purpose)
         sock.close()
-        print(f"[SERVER] Connection {addr[0]}:{addr[1]} closed")
+
+
+def grace_type(value):
+    try:
+        seconds = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"'{value}' is not a number")
+    if seconds < 1:
+        raise argparse.ArgumentTypeError("grace period must be at least 1")
+    return seconds
 
 
 def parse_args():
@@ -258,6 +382,10 @@ def parse_args():
     parser.add_argument("-p", dest="port", type=port_type, required=True,
                         metavar="PORT",
                         help="listening port (1024-65535)")
+    parser.add_argument("-g", dest="grace", type=grace_type,
+                        default=DEFAULT_GRACE, metavar="SECONDS",
+                        help="how long to hold a dropped player's seat "
+                             f"(default {DEFAULT_GRACE})")
     return parser.parse_args()
 
 
@@ -274,28 +402,15 @@ def main():
     server_sock.listen()
     print(f"[SERVER] Listening on {HOST}:{args.port}")
 
-    game = GameState()
+    game = GameState(args.grace)
 
     try:
         # main thread only accepts connections
         while True:
             conn, addr = server_sock.accept()
-            player_id = game.reserve_seat(conn)
-            if player_id is None:
-                print(f"[SERVER] Rejected {addr[0]}:{addr[1]} (game full)")
-                try:
-                    send_msg(conn, {
-                        "msg_type": "ERROR",
-                        "message": "Game is full. Try again later.",
-                    })
-                except OSError:
-                    pass
-                conn.close()
-                continue
-
-            print(f"[SERVER] {addr[0]}:{addr[1]} assigned {player_id}")
+            print(f"[SERVER] New connection from {addr[0]}:{addr[1]}")
             worker = threading.Thread(target=handle_client,
-                                      args=(game, conn, addr, player_id),
+                                      args=(game, conn, addr),
                                       daemon=True)
             worker.start()
     except KeyboardInterrupt:

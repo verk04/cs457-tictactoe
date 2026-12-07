@@ -38,7 +38,7 @@ When it's your turn, type a cell number 1-9. Type q to quit, which forfeits the 
 
 ### Reconnecting
 
-If a client is closed or loses connection mid-game, run the same client command again within 60 seconds. The server sends back the board, scores, and whose turn it is, and the game continues. If the player doesn't come back in time, the other player wins.
+If a client is closed or loses connection mid-game, run the same client command again within 60 seconds. If you joined with `-n NAME`, you have to use the same name to get your seat back, so nobody else can take it. The server sends back the board, scores, and whose turn it is, and the game continues. If the player doesn't come back in time, the other player wins.
 
 ## CLI Flags
 

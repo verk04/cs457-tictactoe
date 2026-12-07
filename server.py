@@ -51,6 +51,7 @@ class GameState:
         self.grace = grace
         self.players = {}       # player_id -> socket (None while dropped)
         self.names = {}         # player_id -> alias the client sent
+        self.aliases = {}       # player_id -> alias, or None if not given
         self.disconnected = {}  # player_id -> grace period timer
         self.board = [EMPTY] * 9
         self.active_player = None
@@ -75,6 +76,7 @@ class GameState:
 
             self.players[player_id] = sock
             self.names[player_id] = name or player_id
+            self.aliases[player_id] = name
             print(f"[SERVER] {player_id} joined "
                   f"(alias: {self.names[player_id]})")
 
@@ -156,6 +158,7 @@ class GameState:
                 # nobody is playing yet, just free the seat
                 del self.players[player_id]
                 self.names.pop(player_id, None)
+                self.aliases.pop(player_id, None)
                 return
 
             if on_purpose:
@@ -184,13 +187,17 @@ class GameState:
     # ---------------- helpers (lock already held) ----------------
 
     def _reconnect(self, sock, name):
-        # find the dropped seat this client belongs to
+        # find the dropped seat this client belongs to. If the player
+        # joined with an alias, they have to use the same one to get back
+        # in, so nobody else can take over their seat.
         player_id = None
         for pid in self.disconnected:
-            if name is None or self.names.get(pid) == name:
+            if self.aliases.get(pid) == name:
                 player_id = pid
                 break
         if player_id is None:
+            print(f"[SERVER] Rejected reconnect, alias '{name}' does not "
+                  "match a disconnected player")
             return None
 
         timer, _ = self.disconnected.pop(player_id)
@@ -271,6 +278,7 @@ class GameState:
             sock.close()
         self.players.clear()
         self.names.clear()
+        self.aliases.clear()
         self.board = [EMPTY] * 9
         self.active_player = None
         self._transition(WAITING_FOR_PLAYERS)

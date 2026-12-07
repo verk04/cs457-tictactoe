@@ -382,6 +382,6 @@ Everything is from the Python standard library, so there was nothing extra to in
 
 - My Sprint 2 design used X/O and row/col, but my Sprint 1 protocol used Player 1/Player 2 and cell numbers 1-9. I had to rewrite the code partway through Sprint 3 to match Sprint 1. I should have checked my earlier docs before starting.
 - The client blocks on `input()` while it's the player's turn, so if the opponent disconnects during that time the notice doesn't show until after the move is entered. Reading the socket and keyboard at the same time (with a second thread or selectors) would fix that.
-- Reconnecting is matched by alias or by the open seat, so someone else could take over a dropped seat if they connected first. A real version would give each player a session token.
+- If a player uses an alias (`-n`), only that alias can reclaim their seat. If they don't use one, anyone who connects without an alias could take the dropped seat. A real version would give each player a session token so this couldn't happen.
 - Scores only live in server memory, so they're lost if the server restarts. Saving them to a file would fix that.
 - Possible additions: support more than one game at a time, a spectator mode, and a timeout for players who stay connected but never make a move.
